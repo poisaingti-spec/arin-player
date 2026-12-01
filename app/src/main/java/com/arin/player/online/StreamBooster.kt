@@ -34,6 +34,10 @@ object StreamBooster {
     private const val MAX_STREAMS = 6
 
     private val fetchPool = Executors.newFixedThreadPool(CONNECTIONS) { r -> Thread(r, "booster-fetch").apply { isDaemon = true } }
+    /** Subtitles read through their own small pool, so they never slow down the picture. */
+    private val backgroundPool = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "booster-bg").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
     private val servePool = Executors.newCachedThreadPool { r -> Thread(r, "booster-serve").apply { isDaemon = true } }
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -51,23 +55,26 @@ object StreamBooster {
         return ".m3u8" !in s && ".mpd" !in s && "manifest" !in s && "/hls" !in s
     }
 
-    /** Returns a copy of [src] whose online links go through the booster. */
-    fun boost(src: PlaybackSource): PlaybackSource {
+    /**
+     * Returns a copy of [src] whose online links go through the booster.
+     * [background] = for the subtitle maker: separate, low-priority downloads.
+     */
+    fun boost(src: PlaybackSource, background: Boolean = false): PlaybackSource {
         if (src.isLocal || !canBoost(src.uri)) return src
         return runCatching {
             src.copy(
-                uri = Uri.parse(register(src.uri.toString(), src.headers)),
-                audioUri = src.audioUri?.let { a -> if (canBoost(a)) Uri.parse(register(a.toString(), src.headers)) else a },
+                uri = Uri.parse(register(src.uri.toString(), src.headers, background)),
+                audioUri = src.audioUri?.let { a -> if (canBoost(a)) Uri.parse(register(a.toString(), src.headers, background)) else a },
                 headers = if (src.audioUri != null && !canBoost(src.audioUri)) src.headers else emptyMap(),
             )
         }.getOrDefault(src)
     }
 
     @Synchronized
-    private fun register(url: String, headers: Map<String, String>): String {
+    private fun register(url: String, headers: Map<String, String>, background: Boolean): String {
         val port = ensureServer()
         val id = UUID.randomUUID().toString().replace("-", "")
-        streams[id] = Upstream(url, headers)
+        streams[id] = Upstream(url, headers, if (background) backgroundPool else fetchPool)
         order.addLast(id)
         while (order.size > MAX_STREAMS) streams.remove(order.removeFirst())
         return "http://127.0.0.1:$port/s/$id"
@@ -89,7 +96,7 @@ object StreamBooster {
 
     // ---------------------------------------------------------------------------------------
 
-    private class Upstream(val url: String, val headers: Map<String, String>) {
+    private class Upstream(val url: String, val headers: Map<String, String>, val pool: java.util.concurrent.ExecutorService) {
         @Volatile var length = -1L
         @Volatile var contentType = "application/octet-stream"
         @Volatile var rangeOk = true
@@ -123,7 +130,16 @@ object StreamBooster {
         fun block(i: Int): Future<ByteArray> = synchronized(blocks) {
             val f = blocks[i]
             if (f != null && !(f.isDone && runCatching { f.get() }.isFailure)) return f
-            fetchPool.submit<ByteArray> { fetch(i) }.also { blocks[i] = it }
+            pool.submit<ByteArray> { fetch(i) }.also { blocks[i] = it }
+        }
+
+        /** After a seek: drop queued downloads far from the new position so the new part comes first. */
+        fun focus(from: Int, to: Int) = synchronized(blocks) {
+            val it = blocks.entries.iterator()
+            while (it.hasNext()) {
+                val (i, f) = it.next()
+                if ((i < from - 1 || i > to) && !f.isDone && f.cancel(false)) it.remove()
+            }
         }
 
         private fun fetch(i: Int): ByteArray {
@@ -211,6 +227,7 @@ object StreamBooster {
 
             var pos = start
             val lastBlock = (end / BLOCK).toInt()
+            up.focus((start / BLOCK).toInt(), min((start / BLOCK).toInt() + AHEAD, lastBlock))
             while (pos <= end) {
                 val bi = (pos / BLOCK).toInt()
                 for (k in bi..min(bi + AHEAD, lastBlock)) up.block(k) // keep the pipeline full

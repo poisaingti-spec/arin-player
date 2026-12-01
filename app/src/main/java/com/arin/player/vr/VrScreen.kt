@@ -34,6 +34,7 @@ fun VrScreen(
     subtitle: String,
     subtitlesOn: Boolean,
     onToggleSubtitles: () -> Unit,
+    onSeek: (Long) -> Unit,
     onExit: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -47,12 +48,8 @@ fun VrScreen(
     }
     val actions = remember {
         object : VrActions {
-            override fun seekBy(deltaMs: Long) {
-                val len = player.length
-                val t = (player.time + deltaMs).coerceIn(0, if (len > 0) len - 1000 else Long.MAX_VALUE)
-                player.setTime(t)
-            }
-            override fun seekTo(ms: Long) { player.setTime(ms) }
+            override fun seekBy(deltaMs: Long) { onSeek((player.time + deltaMs).coerceAtLeast(0)) }
+            override fun seekTo(ms: Long) = onSeek(ms)
             override fun togglePlay() { if (player.isPlaying) player.pause() else player.play() }
             override fun toggleSubtitles() = onToggleSubtitles()
             override fun exit() = onExit()

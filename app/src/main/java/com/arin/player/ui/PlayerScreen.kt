@@ -78,6 +78,11 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import androidx.compose.runtime.mutableIntStateOf
+import kotlin.math.abs
 import com.arin.player.data.Languages
 import com.arin.player.engine.WorldModel
 import androidx.activity.compose.BackHandler
@@ -145,7 +150,9 @@ fun PlayerScreen(
     if (s != null) {
         // Online videos go through the booster: many parallel connections = full internet speed.
         val boosted = remember(s) { StreamBooster.boost(s) }
-        PlayerContent(boosted, settingsVersion, settingsOpen, onBack, onSettings)
+        // Subtitles download through their own low-priority lane so seeking stays fast.
+        val forSubtitles = remember(s) { StreamBooster.boost(s, background = true) }
+        PlayerContent(boosted, forSubtitles, settingsVersion, settingsOpen, onBack, onSettings)
         return
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -175,6 +182,7 @@ fun PlayerScreen(
 @Composable
 private fun PlayerContent(
     source: PlaybackSource,
+    subtitleSource: PlaybackSource,
     settingsVersion: Int,
     settingsOpen: Boolean,
     onBack: () -> Unit,
@@ -193,7 +201,7 @@ private fun PlayerContent(
     // Spoken language for this video (picked in the ⋮ menu); changing it restarts the subtitles
     var spokenLang by remember { mutableStateOf(Languages.byCode(settings.videoLanguage(source.cacheId))) }
     var showLangPicker by remember { mutableStateOf(false) }
-    val engine = remember(spokenLang) { SubtitleEngine(ctx, source, libVlc, scope, spokenLang) }
+    val engine = remember(spokenLang) { SubtitleEngine(ctx, subtitleSource, libVlc, scope, spokenLang) }
     DisposableEffect(engine) { onDispose { engine.stop() } }
     val title = source.title
 
@@ -223,12 +231,18 @@ private fun PlayerContent(
     }
 
     // ---- player setup / teardown
-    DisposableEffect(source) {
-        player.attachViews(videoLayout, null, false, false)
-        val pfd = if (!source.isLocal) null
-        else runCatching { ctx.contentResolver.openFileDescriptor(source.uri, "r") }.getOrNull()
-        val media = when {
-            !source.isLocal -> Media(libVlc, source.uri).apply {
+    val pfdHolder = remember { arrayOfNulls<ParcelFileDescriptor>(1) }
+    var pendingSeek by remember { mutableLongStateOf(-1L) }  // where we're jumping to (-1 = none)
+    var seekAt by remember { mutableLongStateOf(0L) }
+    var seekRetried by remember { mutableStateOf(false) }
+    var lastGoodPos by remember { mutableLongStateOf(0L) }
+    var recoveries by remember { mutableIntStateOf(0) }
+    var seekHint by remember { mutableStateOf<String?>(null) }
+
+    /** Opens the video. Local files: real file path if we may read it (fully seekable), else the file handle. */
+    fun newMedia(): Media? {
+        if (!source.isLocal) {
+            return Media(libVlc, source.uri).apply {
                 // Booster serves from the phone itself, so a short buffer is enough -> faster start.
                 addOption(if (source.uri.host == "127.0.0.1") ":network-caching=1200" else ":network-caching=2500")
                 addOption(":http-reconnect")
@@ -241,9 +255,43 @@ private fun PlayerContent(
                     }
                 }
             }
-            pfd != null -> Media(libVlc, pfd.fileDescriptor)
-            else -> null
         }
+        localPath(ctx, source.uri)?.let { return Media(libVlc, it) }
+        runCatching { pfdHolder[0]?.close() }
+        val pfd = runCatching { ctx.contentResolver.openFileDescriptor(source.uri, "r") }.getOrNull() ?: return null
+        pfdHolder[0] = pfd
+        val seekable = runCatching { Os.lseek(pfd.fileDescriptor, 0, OsConstants.SEEK_CUR); true }.getOrDefault(false)
+        if (!seekable) seekHint = "The app this video was opened from doesn't allow jumping ahead. " +
+            "Open it from your Files / Gallery app instead for full seeking."
+        return Media(libVlc, pfd.fileDescriptor)
+    }
+
+    /** Re-opens the video and continues at [atMs] (used if the stream breaks during a seek). */
+    fun restartAt(atMs: Long) {
+        if (recoveries >= 4) { error = "This video stopped responding. Try again or open it from another app."; return }
+        recoveries++
+        pendingSeek = atMs; seekAt = System.currentTimeMillis(); seekRetried = true
+        val m = newMedia() ?: return
+        m.setHWDecoderEnabled(true, false)
+        player.media = m
+        m.release()
+        player.play()
+    }
+
+    /** Jump to any point; subtitles follow. */
+    fun seekTo(target: Long) {
+        val len = if (lenMs > 0) lenMs else player.length
+        val t = target.coerceIn(0, if (len > 2_000) len - 1_500 else Long.MAX_VALUE)
+        posMs = t
+        pendingSeek = t; seekAt = System.currentTimeMillis(); seekRetried = false
+        engine.onPosition(t)
+        if (player.isSeekable || player.media == null) player.setTime(t) else restartAt(t)
+        if (!player.isPlaying) player.play()
+    }
+
+    DisposableEffect(source) {
+        player.attachViews(videoLayout, null, false, false)
+        val media = newMedia()
         if (media == null) {
             error = "Can't open this file"
         } else {
@@ -254,13 +302,34 @@ private fun PlayerContent(
         }
         player.setEventListener { e ->
             when (e.type) {
-                MediaPlayer.Event.Playing -> isPlaying = true
+                MediaPlayer.Event.Playing -> {
+                    isPlaying = true
+                    // After re-opening, continue where the user wanted to be
+                    val ps = pendingSeek
+                    if (ps >= 0 && abs(player.time - ps) > 3_000) player.setTime(ps)
+                }
+                MediaPlayer.Event.TimeChanged -> {
+                    val t = e.timeChanged
+                    val ps = pendingSeek
+                    if (ps >= 0 && abs(t - ps) < 4_000) { pendingSeek = -1; recoveries = 0 }
+                    if (pendingSeek < 0 && t > 0) lastGoodPos = t
+                }
                 MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped -> isPlaying = false
-                MediaPlayer.Event.EndReached -> { isPlaying = false; showControls = true }
+                MediaPlayer.Event.EndReached -> {
+                    isPlaying = false
+                    val len = lenMs
+                    val where = if (pendingSeek >= 0) pendingSeek else lastGoodPos
+                    // "Ended" long before the real end = the stream broke (usually during a seek): recover.
+                    if (len > 0 && where < len - 8_000) restartAt(where) else showControls = true
+                }
                 MediaPlayer.Event.LengthChanged -> if (e.lengthChanged > 0) {
                     lenMs = e.lengthChanged
                 }
-                MediaPlayer.Event.EncounteredError -> error = "This video couldn't be played"
+                MediaPlayer.Event.EncounteredError -> {
+                    val where = if (pendingSeek >= 0) pendingSeek else lastGoodPos
+                    if (recoveries < 3 && (lenMs > 0 || where > 0)) restartAt(where)
+                    else error = "This video couldn't be played"
+                }
             }
         }
         view.keepScreenOn = true
@@ -272,7 +341,21 @@ private fun PlayerContent(
             player.detachViews()
             player.release()
             libVlc.release()
-            runCatching { pfd?.close() }
+            runCatching { pfdHolder[0]?.close() }
+        }
+    }
+
+    // ---- seek watchdog: if a jump doesn't take (black / stuck / back at the start), try again
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(500)
+            val ps = pendingSeek
+            if (ps < 0) continue
+            val waited = System.currentTimeMillis() - seekAt
+            val t = player.time
+            if (abs(t - ps) < 4_000) { pendingSeek = -1; recoveries = 0; continue }
+            if (waited > 3_000 && !seekRetried) { seekRetried = true; player.setTime(ps) }
+            else if (waited > 7_000) restartAt(ps)
         }
     }
 
@@ -298,7 +381,9 @@ private fun PlayerContent(
     LaunchedEffect(Unit) {
         while (true) {
             val t = player.time
-            if (t >= 0) { posMs = t; engine.onPosition(t) }
+            val ps = pendingSeek
+            val landing = ps >= 0 && abs(t - ps) > 3_000 && System.currentTimeMillis() - seekAt < 10_000
+            if (t >= 0 && !landing) { posMs = t; engine.onPosition(t) }
             if (lenMs <= 0 && player.length > 0) lenMs = player.length
             delay(50)
         }
@@ -367,6 +452,14 @@ private fun PlayerContent(
         error?.let {
             Text(it, color = Color.White, modifier = Modifier.align(Alignment.Center).padding(24.dp))
         }
+        seekHint?.let { hint ->
+            LaunchedEffect(hint) { delay(8_000); seekHint = null }
+            Text(
+                hint, color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp, start = 24.dp, end = 24.dp)
+                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(8.dp)).padding(10.dp),
+            )
+        }
 
         // While subtitles are still being made, keep a small progress badge visible.
         if (!showControls && coverage.isNotEmpty() && progress < 1f) {
@@ -423,7 +516,7 @@ private fun PlayerContent(
                     horizontalArrangement = Arrangement.spacedBy(32.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { player.setTime((posMs - 10_000).coerceAtLeast(0)); lastTouch = System.currentTimeMillis() }) {
+                    IconButton(onClick = { seekTo(posMs - 10_000); lastTouch = System.currentTimeMillis() }) {
                         Icon(Icons.Filled.Replay10, "Back 10s", tint = Color.White, modifier = Modifier.size(36.dp))
                     }
                     IconButton(
@@ -432,7 +525,7 @@ private fun PlayerContent(
                     ) {
                         Icon(if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, "Play/Pause", tint = Color.White, modifier = Modifier.size(48.dp))
                     }
-                    IconButton(onClick = { player.setTime(posMs + 10_000); lastTouch = System.currentTimeMillis() }) {
+                    IconButton(onClick = { seekTo(posMs + 10_000); lastTouch = System.currentTimeMillis() }) {
                         Icon(Icons.Filled.Forward10, "Forward 10s", tint = Color.White, modifier = Modifier.size(36.dp))
                     }
                 }
@@ -484,7 +577,7 @@ private fun PlayerContent(
                         value = (dragging ?: posMs.toFloat()).coerceIn(0f, sliderMax),
                         valueRange = 0f..sliderMax,
                         onValueChange = { dragging = it; lastTouch = System.currentTimeMillis() },
-                        onValueChangeFinished = { dragging?.let { player.setTime(it.toLong()) }; dragging = null },
+                        onValueChangeFinished = { dragging?.let { seekTo(it.toLong()) }; dragging = null },
                         colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
                     )
                     Row {
@@ -507,6 +600,7 @@ private fun PlayerContent(
                 subtitle = current?.text.orEmpty(),
                 subtitlesOn = subsOn,
                 onToggleSubtitles = { subsOn = !subsOn },
+                onSeek = { seekTo(it) },
                 onExit = { vrOn = false },
             )
         }
@@ -552,6 +646,14 @@ private fun fmt(ms: Long): String {
     return if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
     else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
 }
+
+/** A real file path for a local video, if this app may read it directly (gives VLC full seeking). */
+private fun localPath(ctx: android.content.Context, uri: Uri): String? = runCatching {
+    if (uri.scheme == "file") return@runCatching uri.path?.takeIf { java.io.File(it).canRead() }
+    ctx.contentResolver.query(uri, arrayOf("_data"), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    }?.takeIf { java.io.File(it).canRead() }
+}.getOrNull()
 
 private fun displayName(ctx: android.content.Context, uri: Uri): String =
     runCatching {
